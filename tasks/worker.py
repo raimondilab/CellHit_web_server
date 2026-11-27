@@ -176,6 +176,24 @@ inference_paths_prism = InferencePaths(
 )
 
 
+def _report_nans(stage, df):
+    """Debug helper: print how many NaN/Inf values a dataframe holds after a pipeline stage."""
+    if not isinstance(df, pd.DataFrame):
+        print(f"[NaN check] {stage}: not a DataFrame ({type(df).__name__})", flush=True)
+        return
+    numeric = df.select_dtypes(include=[np.number])
+    nan_mask = numeric.isna()
+    n_nan = int(nan_mask.values.sum())
+    n_inf = int(np.isinf(numeric.values).sum())
+    if n_nan or n_inf:
+        cols = numeric.columns[nan_mask.any()]
+        rows = numeric.index[nan_mask.any(axis=1)]
+        print(f"[NaN check] {stage}: shape={df.shape}, NaN={n_nan}, Inf={n_inf}, "
+              f"NaN columns={len(cols)}, NaN rows={len(rows)}, e.g. {list(cols[:20])}", flush=True)
+    else:
+        print(f"[NaN check] {stage}: shape={df.shape}, no NaN/Inf", flush=True)
+
+
 def _child_entry(conn, task, task_id, func, args):
     """Run func(task, *args) inside the child process and send the outcome to the parent."""
     try:
@@ -251,6 +269,8 @@ def _analysis_impl(self, file, datasets, datatype):
 
         # Preprocess data
         data, code, tissue, covariate_labels, batch_labels = preprocess_data(df, gene_lengths_series, datatype)
+        _report_nans("after preprocess_data", data)
+        print(f"[NaN check] datatype={datatype}, covariate_labels={covariate_labels}", flush=True)
 
         if 'BATCH' in df.columns:
             batch_labels_int = list(map(lambda x: int(x[0]), batch_labels))
@@ -262,10 +282,12 @@ def _analysis_impl(self, file, datasets, datatype):
         transform_source = 'target' if datatype == "patient" else 'reference'
         corrected = batch_correct(data, covariate_labels, preprocess_paths, transform_source=transform_source,
                                   batch_labels=batch_labels_int)
+        _report_nans("after batch_correct", corrected)
 
         # Step 3: Imputation
         self.update_state(state='PROGRESS', meta='Imputation')
         imputed = impute_missing(corrected, preprocess_paths, covariate_labels)
+        _report_nans("after impute_missing", imputed)
 
         # Step 4: Transform
         self.update_state(state='PROGRESS', meta='Transform')
@@ -525,6 +547,12 @@ def _alignment_impl(self, file, datatype):
 
 # Preprocess user data
 def preprocess_data(data, gene_lengths, datatype):
+    # Drop unnamed columns (e.g. an index saved by pandas into the CSV)
+    unnamed_cols = data.columns[data.columns.astype(str).str.startswith('Unnamed:')]
+    if len(unnamed_cols) > 0:
+        print(f"Dropping unnamed columns: {list(unnamed_cols)}", flush=True)
+        data = data.drop(columns=unnamed_cols)
+
     if 'SAMPLE' in data.columns:
         data = data.set_index('SAMPLE')
 
@@ -558,6 +586,9 @@ def preprocess_data(data, gene_lengths, datatype):
     common_genes = data_numeric.columns.intersection(gene_lengths.index)
     data_numeric = data_numeric[common_genes]
     gene_lengths = gene_lengths.loc[common_genes]
+    bad_lengths = gene_lengths[gene_lengths.isna() | (gene_lengths <= 0)]
+    print(f"[NaN check] common genes={len(common_genes)}, invalid gene lengths={len(bad_lengths)} "
+          f"{list(bad_lengths.index[:20])}", flush=True)
 
     # Convert raw counts to TPM
     tpm = raw_counts_to_log2_tpm(data_numeric, gene_lengths)
