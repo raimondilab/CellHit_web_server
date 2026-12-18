@@ -12,6 +12,9 @@ import Papa from 'papaparse';
 import JSZip from 'jszip';
 import { ungzip } from 'pako';
 
+// Most samples a single job may carry
+const MAX_SAMPLES = 300;
+
 
 const DataSubmission = ({ setIsSubmit, setTaskId, setTaskStatus, alignOnly, setAlignOnly }) => {
 
@@ -366,104 +369,125 @@ function validateFile(fileContent) {
 
     const requiredColumns = ['TCGA_CODE', 'TISSUE', 'SAMPLE'];
 
+    // Rows come back as arrays. With header: true every row becomes an object with one
+    // property per gene, which is millions of properties for a file of this shape.
     Papa.parse(fileContent, {
-      header: true,
+      header: false,
       skipEmptyLines: true,
       complete: function (result) {
-        const { data, errors, meta } = result;
+        const { data, errors } = result;
 
         if (errors.length > 0) {
           reject(new Error(`Error parsing the file: ${errors.map(err => err.message).join(', ')}`));
           return;
         }
 
-        if (!meta.fields || meta.fields.length === 0) {
+        if (!data || data.length === 0 || !data[0] || data[0].length === 0) {
           reject(new Error("Could not detect any columns. The file might be empty or not in a valid CSV format."));
           return;
         }
 
-        const originalFields = meta.fields;
-        const emptyHeaderIndices = [];
-        originalFields.forEach((field, index) => {
-          if (field === null || String(field).trim() === '' || !field || field.toUpperCase() === 'NAN') {
-            emptyHeaderIndices.push(index);
-          }
-        });
+        const fields = data[0];
 
-        if (emptyHeaderIndices.length > 0) {
-          reject(new Error(`Data found under a missing header. All columns must have a header.`));
-          return;
+        for (let j = 0; j < fields.length; j++) {
+          const field = fields[j];
+          if (field === null || String(field).trim() === '' || !field || field.toUpperCase() === 'NAN') {
+            reject(new Error(`Data found under a missing header. All columns must have a header.`));
+            return;
+          }
         }
 
-        const validColumns = meta.fields.filter(col => col && col.trim());
-        const missingColumns = requiredColumns.filter(col => !validColumns.includes(col));
+        const missingColumns = requiredColumns.filter(col => !fields.includes(col));
         if (missingColumns.length > 0) {
           reject(new Error(`Missing required columns: ${missingColumns.join(', ')}`));
           return;
         }
 
-        const dataColumns = validColumns.filter(col => !requiredColumns.includes(col));
+        const tcgaIndex = fields.indexOf('TCGA_CODE');
+        const tissueIndex = fields.indexOf('TISSUE');
+        const sampleIndex = fields.indexOf('SAMPLE');
+        const batchIndex = fields.indexOf('BATCH');
+        const hasBatchColumn = batchIndex !== -1;
 
-        if (dataColumns.length < 3) {
-          reject(new Error(`At least three data columns are required. Only found ${dataColumns.length}.`));
+        // Every column that is not one of the three required ones, BATCH included,
+        // exactly as the previous version counted them
+        const dataIndexes = [];
+        for (let j = 0; j < fields.length; j++) {
+          if (j !== tcgaIndex && j !== tissueIndex && j !== sampleIndex) dataIndexes.push(j);
+        }
+
+        if (dataIndexes.length < 3) {
+          reject(new Error(`At least three data columns are required. Only found ${dataIndexes.length}.`));
           return;
         }
 
-        const cleanedData = data.map(row => {
-          const cleanedRow = {};
-          for (let col of validColumns) {
-            if (row.hasOwnProperty(col)) {
-              cleanedRow[col] = row[col];
-            }
-          }
-          return cleanedRow;
-        });
+        const sampleCount = data.length - 1;
 
-        if (cleanedData.length < 3) {
-          reject(new Error(`Validation failed: At least 3 samples are required. Your file contains ${cleanedData.length} sample(s).`));
+        if (sampleCount < 3) {
+          reject(new Error(`Validation failed: At least 3 samples are required. Your file contains ${sampleCount} sample(s).`));
           return;
         }
 
-        if (cleanedData.length > 150) {
-          reject(new Error(`Validation failed: Maximum limit exceeded. You can only process up to 150 samples per job. Your file contains ${cleanedData.length} samples.`));
+        if (sampleCount > MAX_SAMPLES) {
+          reject(new Error(`Validation failed: Maximum limit exceeded. You can only process up to ${MAX_SAMPLES} samples per job. Your file contains ${sampleCount} samples.`));
           return;
         }
 
+        // One entry per row. The previous version held one per cell, which for this
+        // file shape meant millions of strings for a check that is about rows.
         const sampleTracker = new Set();
-        const hasBatchColumn = validColumns.includes('BATCH');
+        const batchGroups = {};
 
-        for (let i = 0; i < cleanedData.length; i++) {
-          const row = cleanedData[i];
-          const originalRowNum = i + 2; // header + 1
+        for (let i = 1; i < data.length; i++) {
+          const row = data[i];
+          const originalRowNum = i + 1; // header is row 1
 
-          if (!row.TCGA_CODE || !String(row.TCGA_CODE).trim() ||
-              (typeof tcgaCodeMap !== 'undefined' && !tcgaCodeMap.includes(String(row.TCGA_CODE).trim()))) {
-            reject(new Error(`Invalid or missing TCGA_CODE in row ${originalRowNum}: '${row.TCGA_CODE}'`));
+          if (row.length !== fields.length) {
+            reject(new Error(`Row ${originalRowNum} has ${row.length} values but the header has ${fields.length} columns.`));
             return;
           }
 
-          if (!row.TISSUE || !String(row.TISSUE).trim() ||
-              (typeof tissue !== 'undefined' && !tissue.includes(String(row.TISSUE).trim()))) {
-            reject(new Error(`Invalid or missing TISSUE in row ${originalRowNum}: '${row.TISSUE}'`));
+          const tcgaValue = row[tcgaIndex];
+          if (!tcgaValue || !String(tcgaValue).trim() ||
+              (typeof tcgaCodeMap !== 'undefined' && !tcgaCodeMap.includes(String(tcgaValue).trim()))) {
+            reject(new Error(`Invalid or missing TCGA_CODE in row ${originalRowNum}: '${tcgaValue}'`));
             return;
           }
 
-          const sample = String(row.SAMPLE).trim();
+          const tissueValue = row[tissueIndex];
+          if (!tissueValue || !String(tissueValue).trim() ||
+              (typeof tissue !== 'undefined' && !tissue.includes(String(tissueValue).trim()))) {
+            reject(new Error(`Invalid or missing TISSUE in row ${originalRowNum}: '${tissueValue}'`));
+            return;
+          }
+
+          const sample = String(row[sampleIndex]).trim();
           if (!sample) {
             reject(new Error(`Missing or empty SAMPLE in row ${originalRowNum}`));
             return;
           }
 
           if (hasBatchColumn) {
-            const batchValue = String(row.BATCH).trim();
+            const batchValue = String(row[batchIndex]).trim();
             if (batchValue === '' || batchValue === '0' || isNaN(batchValue) || !Number.isInteger(Number(batchValue))) {
-              reject(new Error(`Invalid BATCH value in row ${originalRowNum}: '${row.BATCH}'. BATCH must be a non-zero integer.`));
+              reject(new Error(`Invalid BATCH value in row ${originalRowNum}: '${row[batchIndex]}'. BATCH must be a non-zero integer.`));
               return;
             }
+
+            const groupKey = `${String(tcgaValue).trim()}|${String(tissueValue).trim()}|${batchValue}`;
+            batchGroups[groupKey] = (batchGroups[groupKey] || 0) + 1;
           }
 
-          for (let col of dataColumns) {
-            const value = row[col];
+          const sampleKey = `${tcgaValue}|${sample}`;
+          if (sampleTracker.has(sampleKey)) {
+            reject(new Error(`Duplicate entry for SAMPLE '${sample}' under TCGA_CODE '${tcgaValue}' at row ${originalRowNum}`));
+            return;
+          }
+          sampleTracker.add(sampleKey);
+
+          for (let k = 0; k < dataIndexes.length; k++) {
+            const column = dataIndexes[k];
+            const value = row[column];
             let isInvalid = false;
             let reason = '';
 
@@ -475,7 +499,7 @@ function validateFile(fileContent) {
               if (stringValue === '') {
                 isInvalid = true;
                 reason = 'empty string';
-              } else if (stringValue.toUpperCase() === 'NAN') {
+              } else if (stringValue.length === 3 && stringValue.toUpperCase() === 'NAN') {
                 isInvalid = true;
                 reason = "'NaN' string";
               } else if (isNaN(parseFloat(stringValue))) {
@@ -485,50 +509,23 @@ function validateFile(fileContent) {
             }
 
             if (isInvalid) {
-              reject(new Error(`Data columns must contain valid numeric values only. Found invalid value (${reason}) in column '${col}', row ${originalRowNum}: '${value}'`));
+              reject(new Error(`Data columns must contain valid numeric values only. Found invalid value (${reason}) in column '${fields[column]}', row ${originalRowNum}: '${value}'`));
               return;
             }
-
-            const key = `${row.TCGA_CODE}|${sample}|${col}`;
-            if (sampleTracker.has(key)) {
-              reject(new Error(`Duplicate entry for SAMPLE '${sample}' under TCGA_CODE '${row.TCGA_CODE}' and column '${col}' at row ${originalRowNum}`));
-              return;
-            }
-            sampleTracker.add(key);
           }
         }
 
-        // START: New validation for BATCH sample count
         if (hasBatchColumn) {
-          const batchGroups = {}; // Stores counts: { 'TCGA|TISSUE|BATCH': count }
-
-          // Count samples for each TCGA|TISSUE|BATCH combination
-          for (let i = 0; i < cleanedData.length; i++) {
-            const row = cleanedData[i];
-            const tcga = String(row.TCGA_CODE).trim();
-            const tissue = String(row.TISSUE).trim();
-            const batch = String(row.BATCH).trim();
-            
-            const key = `${tcga}|${tissue}|${batch}`;
-
-            if (!batchGroups[key]) {
-              batchGroups[key] = 0;
-            }
-            batchGroups[key]++;
-          }
-
-          // Check if any group has fewer than 3 samples
           for (const key in batchGroups) {
             if (batchGroups[key] < 3) {
-              const [tcga, tissue, batch] = key.split('|');
-              reject(new Error(`Validation failed: The combination of TCGA_CODE '${tcga}' and TISSUE '${tissue}' for BATCH '${batch}' must have at least 3 samples. Found ${batchGroups[key]}.`));
-              return; // Stop validation
+              const [tcga, tissueName, batch] = key.split('|');
+              reject(new Error(`Validation failed: The combination of TCGA_CODE '${tcga}' and TISSUE '${tissueName}' for BATCH '${batch}' must have at least 3 samples. Found ${batchGroups[key]}.`));
+              return;
             }
           }
         }
-        // END: New validation
 
-        resolve(cleanedData);
+        resolve({ samples: sampleCount, columns: dataIndexes.length });
       },
       error: function (error) {
         reject(new Error(`Error reading or parsing the file: ${error.message}`));
