@@ -48,15 +48,15 @@ class Query:
         return await asyncio.to_thread(QueryResolver.get_heatmap, task_id, top, dataset)
 
     @strawberry.field
-    async def get_table_page(self, task_id: str, dataset: Optional[str] = None,
-                             drug: Optional[str] = None, offset: int = 0, limit: int = 5,
+    async def get_table_page(self, task_id: str, datasets: Optional[List[str]] = None,
+                             drugs: Optional[List[str]] = None, offset: int = 0, limit: int = 5,
                              sort_field: Optional[str] = None, sort_order: int = 0) -> Task:
-        return await asyncio.to_thread(QueryResolver.get_table_page, task_id, dataset, drug,
+        return await asyncio.to_thread(QueryResolver.get_table_page, task_id, datasets, drugs,
                                        offset, limit, sort_field, sort_order)
 
     @strawberry.field
-    async def get_table_filters(self, task_id: str, dataset: Optional[str] = None) -> Task:
-        return await asyncio.to_thread(QueryResolver.get_table_filters, task_id, dataset)
+    async def get_table_filters(self, task_id: str, datasets: Optional[List[str]] = None) -> Task:
+        return await asyncio.to_thread(QueryResolver.get_table_filters, task_id, datasets)
 
 
 @strawberry.type

@@ -41,6 +41,9 @@ EXACT_NEIGHBOR_FIELDS = {"neigh_cell_line"}
 # call from asking for the whole table, which is what reading it by page avoids
 TABLE_PAGE_MAX = 50000
 
+# Most values a single filter may list, so that one call cannot build an endless query
+TABLE_FILTER_MAX = 5000
+
 
 def _table_columns(conn):
     return [row[1] for row in conn.execute('PRAGMA table_info(predictions)')]
@@ -63,18 +66,25 @@ def _table_connect(task_id):
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
 
-def _table_where(dataset, drug):
+def _in_clause(column, values):
+    """A quoted IN clause and its parameters, for a filter that lists several values."""
+    values = list(values)[:TABLE_FILTER_MAX]
+    placeholders = ", ".join("?" * len(values))
+    return f'"{column}" IN ({placeholders})', values
+
+
+def _table_where(datasets, drugs):
+    """The WHERE of the current filter; an empty list means the filter is not applied."""
     clauses, params = [], []
-    if dataset:
-        clauses.append('"dataset" = ?')
-        params.append(dataset)
-    if drug:
-        clauses.append('"DrugName" = ?')
-        params.append(drug)
+    for column, values in (("dataset", datasets), ("DrugName", drugs)):
+        if values:
+            clause, used = _in_clause(column, values)
+            clauses.append(clause)
+            params.extend(used)
     return (f" WHERE {' AND '.join(clauses)}" if clauses else ""), params
 
 
-def read_table_page(task_id, dataset=None, drug=None, offset=0, limit=5,
+def read_table_page(task_id, datasets=None, drugs=None, offset=0, limit=5,
                     sort_field=None, sort_order=0):
     """Read one page of a task's predictions table.
 
@@ -91,7 +101,7 @@ def read_table_page(task_id, dataset=None, drug=None, offset=0, limit=5,
     try:
         columns = _table_columns(conn)
         json_columns = [column for column in _table_json_columns(conn) if column in columns]
-        where, params = _table_where(dataset, drug)
+        where, params = _table_where(datasets, drugs)
 
         total = conn.execute(f"SELECT COUNT(*) FROM predictions{where}", params).fetchone()[0]
 
@@ -121,29 +131,29 @@ def read_table_page(task_id, dataset=None, drug=None, offset=0, limit=5,
     return {"rows": records, "total": total, "offset": offset, "limit": limit}
 
 
-def read_table_filters(task_id, dataset=None):
-    """The dataset list of a task and, for one dataset, its drug list and row count."""
+def read_table_filters(task_id, datasets=None):
+    """What the filters of a task offer: every dataset, the drugs of the chosen ones, the count.
+
+    `datasets` empty means no dataset is chosen, so the drugs and the count cover the
+    whole table, which is what the filters show before anything is picked.
+    """
     conn = _table_connect(task_id)
     if conn is None:
         return None
 
     try:
-        datasets = [row[0] for row in conn.execute(
+        all_datasets = [row[0] for row in conn.execute(
             'SELECT DISTINCT "dataset" FROM predictions ORDER BY "dataset"')]
 
-        if dataset:
-            drugs = [row[0] for row in conn.execute(
-                'SELECT DISTINCT "DrugName" FROM predictions WHERE "dataset" = ? '
-                'ORDER BY "DrugName"', [dataset])]
-            total = conn.execute(
-                'SELECT COUNT(*) FROM predictions WHERE "dataset" = ?', [dataset]).fetchone()[0]
-        else:
-            drugs = []
-            total = conn.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+        where, params = _table_where(datasets, None)
+
+        drugs = [row[0] for row in conn.execute(
+            f'SELECT DISTINCT "DrugName" FROM predictions{where} ORDER BY "DrugName"', params)]
+        total = conn.execute(f"SELECT COUNT(*) FROM predictions{where}", params).fetchone()[0]
     finally:
         conn.close()
 
-    return {"datasets": datasets, "drugs": drugs, "total": total}
+    return {"datasets": all_datasets, "drugs": drugs, "total": total}
 
 
 def apply_pagination(query, model, pagination: (schemas.PaginationInput | None)):
@@ -525,11 +535,11 @@ class QueryResolver:
         return schemas.Task(task_id=task.id, status=task.status, result=result, type=task_type)
 
     @staticmethod
-    def get_table_page(task_id: str, dataset: Optional[str] = None, drug: Optional[str] = None,
-                       offset: int = 0, limit: int = 5, sort_field: Optional[str] = None,
-                       sort_order: int = 0) -> schemas.Task:
+    def get_table_page(task_id: str, datasets: (List[str] | None) = None,
+                       drugs: (List[str] | None) = None, offset: int = 0, limit: int = 5,
+                       sort_field: Optional[str] = None, sort_order: int = 0) -> schemas.Task:
         """One page of the result table, with the row count of the current filter."""
-        page = read_table_page(task_id, dataset, drug, offset, limit, sort_field, sort_order)
+        page = read_table_page(task_id, datasets, drugs, offset, limit, sort_field, sort_order)
 
         if page is None:
             return schemas.Task(task_id=task_id, status="NO TABLE", result="", type="analysis")
@@ -537,9 +547,9 @@ class QueryResolver:
         return schemas.Task(task_id=task_id, status="SUCCESS", result=page, type="analysis")
 
     @staticmethod
-    def get_table_filters(task_id: str, dataset: Optional[str] = None) -> schemas.Task:
-        """The datasets of a task and, for one of them, its drugs and its row count."""
-        filters = read_table_filters(task_id, dataset)
+    def get_table_filters(task_id: str, datasets: (List[str] | None) = None) -> schemas.Task:
+        """Every dataset of a task, the drugs of the chosen ones, and the row count."""
+        filters = read_table_filters(task_id, datasets)
 
         if filters is None:
             return schemas.Task(task_id=task_id, status="NO TABLE", result="", type="analysis")
