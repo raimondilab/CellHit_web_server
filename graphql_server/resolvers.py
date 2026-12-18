@@ -156,6 +156,26 @@ def read_table_filters(task_id, datasets=None):
     return {"datasets": all_datasets, "drugs": drugs, "total": total}
 
 
+def read_heatmap_frame(task_id, dataset):
+    """The three columns the heatmap is built from, for one dataset of a task.
+
+    The heatmap only pivots index, prediction and DrugName, so the other columns of
+    the table are never read.
+    """
+    conn = _table_connect(task_id)
+    if conn is None:
+        return None
+
+    try:
+        rows = conn.execute(
+            'SELECT "index", "prediction", "DrugName" FROM predictions WHERE "dataset" = ?',
+            [dataset]).fetchall()
+    finally:
+        conn.close()
+
+    return pd.DataFrame(rows, columns=["index", "prediction", "DrugName"])
+
+
 def apply_pagination(query, model, pagination: (schemas.PaginationInput | None)):
     """Apply the optional drug, sample, neighbor and sample annotation filters, then offset and limit."""
     if pagination is None:
@@ -466,17 +486,13 @@ class QueryResolver:
     @staticmethod
     def get_heatmap(task_id: str, top: int, dataset: str) -> schemas.Task:
 
-        task = worker.get_task(task_id)
+        # Read the three columns the heatmap needs, instead of the whole task result
+        heatmap_df = read_heatmap_frame(task_id, dataset)
 
-        if not task.result:
+        if heatmap_df is None or heatmap_df.empty:
             return schemas.Task(task_id=task_id, status="SUCCESS", result="", type="analysis")
 
         dataset_upper = dataset.upper()
-
-        result = task.result.get("table")
-
-        heatmap_df = pd.DataFrame(result)
-        heatmap_df = heatmap_df[heatmap_df['dataset'] == dataset]
 
         processed_data = worker.preprocess_heatmap_data(heatmap_df, dataset)
 
