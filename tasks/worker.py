@@ -8,6 +8,7 @@ random.seed(0)
 
 import json
 import multiprocessing as mp
+import sqlite3
 import sys
 import traceback
 
@@ -456,6 +457,10 @@ def _analysis_impl(self, file, datasets, datatype):
         # Reset index of the combined dataframe
         combined_predictions_df = combined_predictions_df.reset_index(drop=True)
 
+        # Keep the table on disk as well, so the site can later read it one page at a
+        # time instead of receiving every row of every drug in a single response
+        save_table_sqlite(task_id, combined_predictions_df)
+
         # Convert the combined dataframe to JSON
         predictions_json = combined_predictions_df.fillna("").to_dict(orient='records')
 
@@ -882,6 +887,40 @@ def save_numpy_dict(task_id, dic_type, dataset, data):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     file_path = os.path.join(RESULTS_DIR, f"{task_id}_{dataset}_{dic_type}.npz")
     np.savez_compressed(file_path, **{str(key): value for key, value in data.items()})
+
+
+def table_sqlite_path(task_id):
+    """Path of the per-task SQLite file holding the predictions table."""
+    return os.path.join(RESULTS_DIR, f"{task_id}_table.sqlite")
+
+
+def save_table_sqlite(task_id, table):
+    """Save the predictions table of a task to SQLite, for page-by-page reading.
+
+    Columns holding dictionaries or lists are stored as JSON text, which is what a
+    column can take. The indexes cover the two filters the result page uses.
+    """
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    path = table_sqlite_path(task_id)
+
+    frame = table.copy()
+    for column in frame.columns:
+        if frame[column].map(lambda value: isinstance(value, (dict, list, tuple))).any():
+            frame[column] = frame[column].map(
+                lambda value: json.dumps(value) if isinstance(value, (dict, list, tuple)) else value)
+
+    try:
+        with sqlite3.connect(path) as conn:
+            frame.to_sql("predictions", conn, if_exists="replace", index=False)
+            conn.execute('CREATE INDEX IF NOT EXISTS predictions_dataset_drug '
+                         'ON predictions (dataset, DrugName)')
+            conn.execute('CREATE INDEX IF NOT EXISTS predictions_dataset_sample '
+                         'ON predictions (dataset, "index")')
+        print(f"[table] {len(frame)} rows written to {path} "
+              f"({os.path.getsize(path) / 2 ** 20:.0f} MB)", flush=True)
+    except Exception as exc:
+        # The table in the task result is unaffected, so a failure here must not fail the job
+        print(f"[table] could not write {path}: {exc}", flush=True)
 
 
 def load_numpy_key(task_id, dic_type, dataset, key):
