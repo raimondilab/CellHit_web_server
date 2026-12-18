@@ -47,6 +47,17 @@ class Query:
     async def get_heatmap(self, task_id: str, top: int, dataset: str) -> Task:
         return await asyncio.to_thread(QueryResolver.get_heatmap, task_id, top, dataset)
 
+    @strawberry.field
+    async def get_table_page(self, task_id: str, dataset: Optional[str] = None,
+                             drug: Optional[str] = None, offset: int = 0, limit: int = 5,
+                             sort_field: Optional[str] = None, sort_order: int = 0) -> Task:
+        return await asyncio.to_thread(QueryResolver.get_table_page, task_id, dataset, drug,
+                                       offset, limit, sort_field, sort_order)
+
+    @strawberry.field
+    async def get_table_filters(self, task_id: str, dataset: Optional[str] = None) -> Task:
+        return await asyncio.to_thread(QueryResolver.get_table_filters, task_id, dataset)
+
 
 @strawberry.type
 class Mutation:

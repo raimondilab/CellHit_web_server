@@ -44,6 +44,12 @@ PARENT_DIR = BASE_DIR.parent
 # Distribution file folder
 RESULTS_DIR = PARENT_DIR / 'distrib_files/'
 
+# Indexes created on the per-task predictions table, each with the columns it needs
+TABLE_INDEXES = (
+    ('predictions_dataset_drug', ('dataset', 'DrugName')),
+    ('predictions_dataset_sample', ('dataset', 'index')),
+)
+
 celery = Celery(__name__)
 celery.conf.broker_url = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
 celery.conf.result_backend = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
@@ -898,26 +904,42 @@ def save_table_sqlite(task_id, table):
     """Save the predictions table of a task to SQLite, for page-by-page reading.
 
     Columns holding dictionaries or lists are stored as JSON text, which is what a
-    column can take. The indexes cover the two filters the result page uses.
+    column can take; their names go into predictions_meta so that whoever reads the
+    table can turn them back into objects. An index is created only when the table
+    really has the columns it needs, so a change of column names cannot lose the file.
     """
     os.makedirs(RESULTS_DIR, exist_ok=True)
     path = table_sqlite_path(task_id)
 
     frame = table.copy()
+    json_columns = []
     for column in frame.columns:
         if frame[column].map(lambda value: isinstance(value, (dict, list, tuple))).any():
+            json_columns.append(column)
             frame[column] = frame[column].map(
                 lambda value: json.dumps(value) if isinstance(value, (dict, list, tuple)) else value)
 
     try:
         with sqlite3.connect(path) as conn:
             frame.to_sql("predictions", conn, if_exists="replace", index=False)
-            conn.execute('CREATE INDEX IF NOT EXISTS predictions_dataset_drug '
-                         'ON predictions (dataset, DrugName)')
-            conn.execute('CREATE INDEX IF NOT EXISTS predictions_dataset_sample '
-                         'ON predictions (dataset, "index")')
+
+            present = set(frame.columns)
+            missing = []
+            for name, columns in TABLE_INDEXES:
+                if present.issuperset(columns):
+                    quoted = ", ".join(f'"{column}"' for column in columns)
+                    conn.execute(f'CREATE INDEX IF NOT EXISTS {name} ON predictions ({quoted})')
+                else:
+                    missing.extend(column for column in columns if column not in present)
+
+            conn.execute('CREATE TABLE IF NOT EXISTS predictions_meta '
+                         '(key TEXT PRIMARY KEY, value TEXT)')
+            conn.execute('INSERT OR REPLACE INTO predictions_meta (key, value) VALUES (?, ?)',
+                         ('json_columns', json.dumps(json_columns)))
+
+        note = f", no index for missing {sorted(set(missing))}" if missing else ""
         print(f"[table] {len(frame)} rows written to {path} "
-              f"({os.path.getsize(path) / 2 ** 20:.0f} MB)", flush=True)
+              f"({os.path.getsize(path) / 2 ** 20:.0f} MB){note}", flush=True)
     except Exception as exc:
         # The table in the task result is unaffected, so a failure here must not fail the job
         print(f"[table] could not write {path}: {exc}", flush=True)

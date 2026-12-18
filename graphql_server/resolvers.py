@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 from fastapi import HTTPException
 from io import StringIO
 
@@ -35,6 +36,114 @@ NEIGHBOR_COLUMNS = {
 
 # Neighbor fields matched exactly (IDs); the others use a case-insensitive partial match
 EXACT_NEIGHBOR_FIELDS = {"neigh_cell_line"}
+
+# A page of the result table is normally a handful of rows; this only stops a single
+# call from asking for the whole table, which is what reading it by page avoids
+TABLE_PAGE_MAX = 50000
+
+
+def _table_columns(conn):
+    return [row[1] for row in conn.execute('PRAGMA table_info(predictions)')]
+
+
+def _table_json_columns(conn):
+    """Names of the columns stored as JSON text, as recorded when the table was written."""
+    try:
+        row = conn.execute("SELECT value FROM predictions_meta WHERE key = 'json_columns'").fetchone()
+    except sqlite3.Error:
+        return []
+    return json.loads(row[0]) if row else []
+
+
+def _table_connect(task_id):
+    """Open the task's table read-only, or None when the task has no table file."""
+    path = worker.table_sqlite_path(task_id)
+    if not os.path.exists(path):
+        return None
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+
+
+def _table_where(dataset, drug):
+    clauses, params = [], []
+    if dataset:
+        clauses.append('"dataset" = ?')
+        params.append(dataset)
+    if drug:
+        clauses.append('"DrugName" = ?')
+        params.append(drug)
+    return (f" WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def read_table_page(task_id, dataset=None, drug=None, offset=0, limit=5,
+                    sort_field=None, sort_order=0):
+    """Read one page of a task's predictions table.
+
+    `sort_field` is used only when it is the name of a real column, which is what
+    keeps it out of the SQL. `sort_order` follows the table component: -1 descending.
+    """
+    conn = _table_connect(task_id)
+    if conn is None:
+        return None
+
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), TABLE_PAGE_MAX))
+
+    try:
+        columns = _table_columns(conn)
+        json_columns = [column for column in _table_json_columns(conn) if column in columns]
+        where, params = _table_where(dataset, drug)
+
+        total = conn.execute(f"SELECT COUNT(*) FROM predictions{where}", params).fetchone()[0]
+
+        order = ""
+        if sort_field in columns:
+            order = f' ORDER BY "{sort_field}" ' + ("DESC" if int(sort_order) < 0 else "ASC")
+
+        selected = ", ".join(f'"{column}"' for column in columns)
+        rows = conn.execute(
+            f"SELECT {selected} FROM predictions{where}{order} LIMIT ? OFFSET ?",
+            params + [limit, offset]).fetchall()
+    finally:
+        conn.close()
+
+    records = []
+    for row in rows:
+        record = dict(zip(columns, row))
+        for column in json_columns:
+            value = record.get(column)
+            if isinstance(value, str):
+                try:
+                    record[column] = json.loads(value)
+                except ValueError:
+                    pass
+        records.append(record)
+
+    return {"rows": records, "total": total, "offset": offset, "limit": limit}
+
+
+def read_table_filters(task_id, dataset=None):
+    """The dataset list of a task and, for one dataset, its drug list and row count."""
+    conn = _table_connect(task_id)
+    if conn is None:
+        return None
+
+    try:
+        datasets = [row[0] for row in conn.execute(
+            'SELECT DISTINCT "dataset" FROM predictions ORDER BY "dataset"')]
+
+        if dataset:
+            drugs = [row[0] for row in conn.execute(
+                'SELECT DISTINCT "DrugName" FROM predictions WHERE "dataset" = ? '
+                'ORDER BY "DrugName"', [dataset])]
+            total = conn.execute(
+                'SELECT COUNT(*) FROM predictions WHERE "dataset" = ?', [dataset]).fetchone()[0]
+        else:
+            drugs = []
+            total = conn.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+    finally:
+        conn.close()
+
+    return {"datasets": datasets, "drugs": drugs, "total": total}
 
 
 def apply_pagination(query, model, pagination: (schemas.PaginationInput | None)):
@@ -414,6 +523,28 @@ class QueryResolver:
             result = ""
 
         return schemas.Task(task_id=task.id, status=task.status, result=result, type=task_type)
+
+    @staticmethod
+    def get_table_page(task_id: str, dataset: Optional[str] = None, drug: Optional[str] = None,
+                       offset: int = 0, limit: int = 5, sort_field: Optional[str] = None,
+                       sort_order: int = 0) -> schemas.Task:
+        """One page of the result table, with the row count of the current filter."""
+        page = read_table_page(task_id, dataset, drug, offset, limit, sort_field, sort_order)
+
+        if page is None:
+            return schemas.Task(task_id=task_id, status="NO TABLE", result="", type="analysis")
+
+        return schemas.Task(task_id=task_id, status="SUCCESS", result=page, type="analysis")
+
+    @staticmethod
+    def get_table_filters(task_id: str, dataset: Optional[str] = None) -> schemas.Task:
+        """The datasets of a task and, for one of them, its drugs and its row count."""
+        filters = read_table_filters(task_id, dataset)
+
+        if filters is None:
+            return schemas.Task(task_id=task_id, status="NO TABLE", result="", type="analysis")
+
+        return schemas.Task(task_id=task_id, status="SUCCESS", result=filters, type="analysis")
 
 
 class MutationResolver:
