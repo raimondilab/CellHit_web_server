@@ -778,6 +778,16 @@ def preprocess_shap_dict(shap_str):
         raise e
 
 
+def batch_sort_key(value):
+    """Order batch labels: the reference 0 first, then by number, then any text label."""
+    text = str(value).strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return (2, 0.0, text)
+    return (0 if number == 0 else 1, number, "")
+
+
 # Draw scatter plot for UMAP
 def draw_scatter_plot(umap, code, color):
     symbol_map = {
@@ -806,8 +816,14 @@ def draw_scatter_plot(umap, code, color):
         "#D3C4A1", "#8C5B7B", "#F1C4B1", "#A4C3B2", "#E2B7A4", "#E1D7D4", "#C9A99D"
     ]
 
+    # Without category_orders the legend follows the order the rows happen to be in,
+    # so the batches come out shuffled. Sorting puts 0, the reference, first, then the
+    # batches by number, which also keeps the grey above on the reference.
+    category_orders = {}
+
     if color == "batch":
         plotlyPalette.insert(0, "#717171")
+        category_orders[color] = sorted(umap[color].dropna().unique(), key=batch_sort_key)
 
     fig = px.scatter(
         umap,
@@ -817,7 +833,8 @@ def draw_scatter_plot(umap, code, color):
         symbol='Source',
         symbol_map=symbol_map,
         hover_data=['oncotree_code', 'Source', 'oncotree_code', 'index', 'tissue'],
-        color_discrete_sequence=plotlyPalette
+        color_discrete_sequence=plotlyPalette,
+        category_orders=category_orders
     )
 
     if color == "oncotree_code":
