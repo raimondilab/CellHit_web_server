@@ -166,15 +166,23 @@ const HomePage = () => {
         target="_blank"
         rel="license noopener noreferrer"
     >
+        {/* Served from here, not from mirrors.creativecommons.org: a third host costs a
+            DNS lookup and a TLS handshake before two icons of a couple of kilobytes.
+            The box is 22 by 22 with objectFit contain, so the space is held whatever
+            the proportions of the file are. */}
         <img
-            style={{ height: '22px', marginLeft: '3px', verticalAlign: 'text-bottom' }}
-            src="https://mirrors.creativecommons.org/presskit/icons/cc.svg?ref=chooser-v1"
+            style={{ height: '22px', width: '22px', objectFit: 'contain',
+                     marginLeft: '3px', verticalAlign: 'text-bottom' }}
+            src="/assets/images/cc.svg"
             alt="CC"
+            decoding="async"
         />
         <img
-            style={{ height: '22px', marginLeft: '3px', verticalAlign: 'text-bottom' }}
-            src="https://mirrors.creativecommons.org/presskit/icons/by.svg?ref=chooser-v1"
+            style={{ height: '22px', width: '22px', objectFit: 'contain',
+                     marginLeft: '3px', verticalAlign: 'text-bottom' }}
+            src="/assets/images/by.svg"
             alt="BY"
+            decoding="async"
         />
 
     </a>
