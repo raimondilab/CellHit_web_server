@@ -65,7 +65,38 @@ celery.conf.update(
     result_expires=60 * 60 * 24 * 30  # 30 days in seconds
 )
 
+def _already_running(*required_args):
+    """True if another process on this machine already runs a celery command with these arguments.
+
+    api.py starts Flower and the Celery worker with Popen when it is imported, and those
+    children outlive the API process. Without this check every restart of the API left the
+    previous worker running, so two workers consumed the same queue and two jobs could run
+    at the same time, each holding about 19 GB.
+
+    The command line is compared argument by argument, never as text: a shell whose own
+    command line happens to mention celery must not be mistaken for a running worker.
+    """
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                args = [a for a in handle.read().decode(errors="replace").split("\x00") if a]
+        except OSError:
+            continue
+        if not any(a == "celery" or a.endswith("/celery") for a in args):
+            continue
+        if all(required in args for required in required_args):
+            return True
+    return False
+
+
 def start_flower():
+    if _already_running("flower"):
+        print("Flower is already running, not starting another", flush=True)
+        return None
+
     flower_cmd = [
         "celery",
         "-A",
@@ -82,6 +113,12 @@ def start_flower():
 
 
 def start_celery(worker_name):
+    # One worker only. A second worker would take a second job at the same time, and
+    # each job holds about 19 GB, so two of them could exhaust the machine.
+    if _already_running("worker", f"{worker_name}@%h"):
+        print("Celery worker is already running, not starting another", flush=True)
+        return None
+
     my_env = os.environ.copy()
     my_env["LANG"] = "C.UTF-8"
     my_env["LC_ALL"] = "C.UTF-8"
@@ -273,7 +310,10 @@ def _analysis_impl(self, file, datasets, datatype):
         print(f"[NaN check] datatype={datatype}, covariate_labels={covariate_labels}", flush=True)
 
         if 'BATCH' in df.columns:
-            batch_labels_int = list(map(lambda x: int(x[0]), batch_labels))
+            # Number the batches by distinct label. int(x[0]) kept only the first
+            # character, so '1', '10' and '13' all collapsed into batch 1.
+            batch_codes = {label: i + 1 for i, label in enumerate(dict.fromkeys(batch_labels))}
+            batch_labels_int = [batch_codes[label] for label in batch_labels]
         else:
             batch_labels_int = None
 
@@ -464,7 +504,10 @@ def _alignment_impl(self, file, datatype):
         data, code, tissue, covariate_labels, batch_labels = preprocess_data(df, gene_lengths_series, datatype)
 
         if 'BATCH' in df.columns:
-            batch_labels_int = list(map(lambda x: int(x[0]), batch_labels))
+            # Number the batches by distinct label. int(x[0]) kept only the first
+            # character, so '1', '10' and '13' all collapsed into batch 1.
+            batch_codes = {label: i + 1 for i, label in enumerate(dict.fromkeys(batch_labels))}
+            batch_labels_int = [batch_codes[label] for label in batch_labels]
         else:
             batch_labels_int = None
 
