@@ -1,7 +1,26 @@
 from scipy.stats import percentileofscore
 import numpy as np
-from pandarallel import pandarallel
-from multiprocessing import cpu_count
+import pandas as pd
+
+
+def percentile_rank(sorted_values, scores):
+    """scipy.stats.percentileofscore(values, score, kind='rank') for many scores at once.
+
+    For one score scipy counts the values strictly below it (left) and the values below
+    or equal to it (right), then returns (left + right + 1 if there is a tie) * 50 / n.
+
+    Args:
+        sorted_values (np.ndarray): the distribution, already sorted
+        scores (np.ndarray): the scores to place in that distribution
+
+    Returns:
+        np.ndarray: the percentile of each score
+    """
+    n = sorted_values.size
+    left = np.searchsorted(sorted_values, scores, side='left')
+    right = np.searchsorted(sorted_values, scores, side='right')
+    # same order of operations as scipy, so the result is identical to the last bit
+    return (left + right + (right > left)) * (50.0 / n)
 
 
 class QuantileScoreComputer(object):
@@ -36,17 +55,55 @@ class QuantileScoreComputer(object):
 
         return score
 
+    def _percentiles_by_group(self, keys, scores, distributions, what):
+        """Percentile of every score in the distribution of its own cell or drug.
+
+        Rows are grouped by key, so each distribution is sorted once and all its rows
+        are placed in a single vectorised pass.
+
+        Args:
+            keys (pd.Series): cell or drug of each row
+            scores (np.ndarray): score of each row
+            distributions (dict): distribution of each key
+            what (str): 'cell' or 'drug', used in the error message
+
+        Returns:
+            np.ndarray: the percentile of each row
+        """
+        keys = pd.Series(np.asarray(keys)).reset_index(drop=True)
+        out = np.full(len(keys), np.nan)
+
+        for key, positions in keys.groupby(keys, sort=False).indices.items():
+            if key not in distributions:
+                raise KeyError(f"No {what} distribution for {key!r}")
+            distribution = np.sort(np.asarray(distributions[key], dtype=float))
+            out[positions] = percentile_rank(distribution, scores[positions])
+
+        return out
+
     def parallel_compute_score(self, df,
                                drug_col='DrugID', cell_col='DepMapID', score_col='Predictions',
                                score_col_out='QuantileScore',
                                n_jobs=-1):
+        """Quantile score of every row, computed in a vectorised way.
 
-        if n_jobs == -1:
-            n_jobs = cpu_count()
+        Args:
+            n_jobs: kept for compatibility with the previous signature; it is not used
 
-        pandarallel.initialize(nb_workers=n_jobs)
-        df[score_col_out] = df.parallel_apply(
-            lambda x: self.compute_score(drug=x[drug_col], cell=x[cell_col], score=x[score_col]), axis=1)
+        Returns:
+            pd.Series: the quantile score, also written into df[score_col_out]
+        """
+        scores = df[score_col].to_numpy(dtype=float)
+
+        efficacy = 1 - (self._percentiles_by_group(df[cell_col], scores, self.distrib_cells, 'cell') * 0.01)
+        selectivity = 1 - (self._percentiles_by_group(df[drug_col], scores, self.distrib_drugs, 'drug') * 0.01)
+
+        # harmonic mean of efficacy and selectivity; when both are zero (the score is the
+        # maximum of its own cell and of its own drug) the result is NaN, as before
+        with np.errstate(invalid='ignore', divide='ignore'):
+            score = 2 * (efficacy * selectivity) / (efficacy + selectivity)
+
+        df[score_col_out] = score
         return df[score_col_out]
 
     def compute_drug_score(self, drug, score, return_distrib=False):
@@ -76,7 +133,7 @@ class QuantileScoreComputer(object):
 
     def save(self, filepath):
         """Save the QuantileScoreComputer object to a file using numpy.
-        
+
         Args:
             filepath (str): Path where to save the object
         """
@@ -89,10 +146,10 @@ class QuantileScoreComputer(object):
     @classmethod
     def load(cls, filepath):
         """Load a QuantileScoreComputer object from a file.
-        
+
         Args:
             filepath (str): Path to the saved object
-            
+
         Returns:
             QuantileScoreComputer: Loaded object
         """

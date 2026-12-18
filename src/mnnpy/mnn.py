@@ -11,11 +11,17 @@ from .utils import adjust_shift_variance, l2_norm, scale_rows
 from scipy.sparse import issparse
 from scipy.spatial import cKDTree
 
+# Genes per block in _averageCorrection and _computeTricubeWeightedAvg. Those two build
+# matrices of samples by genes; doing it one block of genes at a time keeps the temporary
+# arrays small without changing a single value, because the columns are independent.
+GENE_BLOCK = 2048
+
+
 ###############################################################################
 ##################### Marioni MNN Alignment ###################################
 ###############################################################################
 
-def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=None, var_subset=None, 
+def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=None, var_subset=None,
                    cosine_norm=True, n_jobs=None):
     """marioniCorrect is a function that corrects for batch effects using the Marioni method.
 
@@ -43,7 +49,7 @@ def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=Non
         raise ValueError('The number of vars is not equal to the length of var_index.')
     if targ_mat.shape[1] != n_cols:
         raise ValueError('The input matrices have inconsistent number of columns.')
-    
+
     if var_subset is not None:
         subref_mat = ref_mat.loc[:, var_subset].values
         subtarg_mat = targ_mat.loc[:, var_subset].values
@@ -53,24 +59,24 @@ def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=Non
 
     if cosine_norm:
         print('Performing cosine normalization...')
-        in_batches = _cosineNormalization(subref_mat, subtarg_mat, 
-            cos_norm_in=True, cos_norm_out=True, n_jobs=n_jobs)
+        in_batches = _cosineNormalization(subref_mat, subtarg_mat,
+                                          cos_norm_in=True, cos_norm_out=True, n_jobs=n_jobs)
         subref_mat, subtarg_mat = in_batches
         del in_batches
-        #in_batches = _cosineNormalization(ref_mat, targ_mat, 
+        # in_batches = _cosineNormalization(ref_mat, targ_mat,
         #    cos_norm_in=True, cos_norm_out=True, n_jobs=n_jobs)
-        #ref_mat, targ_mat = in_batches
-        #del in_batches
-    
+        # ref_mat, targ_mat = in_batches
+        # del in_batches
+
     print('  Looking for MNNs...')
     mnn_pairs = findMutualNN(data1=subref_mat, data2=subtarg_mat, k1=k1, k2=k2, n_jobs=n_jobs)
-    print('  Found '+str(len(mnn_pairs))+' mutual nearest neighbors.')
+    print('  Found ' + str(len(mnn_pairs)) + ' mutual nearest neighbors.')
     mnn_ref, mnn_targ = np.array(mnn_pairs).T
-    
+
     # TODO: this block shouldn't be usefull
-    idx=np.argsort(mnn_ref)
-    mnn_ref=mnn_ref[idx]
-    mnn_targ=mnn_targ[idx]
+    idx = np.argsort(mnn_ref)
+    mnn_ref = mnn_ref[idx]
+    mnn_targ = mnn_targ[idx]
 
     # compute the overall batch vector
     corvec, _ = _averageCorrection(ref_mat.values, mnn_ref, targ_mat.values, mnn_targ)
@@ -83,7 +89,7 @@ def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=Non
     re_ave_out, npairs = _averageCorrection(ref_mat, mnn_ref, targ, mnn_targ)
     del subref_mat, subtarg_mat, ref_mat
     # TODO: why cKDTRee results depend on how we order the input matrix' datapoints??
-    distances, index = cKDTree(np.take(targ, np.sort(npairs), 0)[:,var_subset]).query(
+    distances, index = cKDTree(np.take(targ, np.sort(npairs), 0)[:, var_subset]).query(
         x=targ[:, var_subset],
         k=min(fk, len(npairs)),
         workers=n_jobs)
@@ -91,7 +97,8 @@ def marioniCorrect(ref_mat, targ_mat, k1=20, k2=20, fk=5, ndist=3, var_index=Non
     targ_mat += _computeTricubeWeightedAvg(re_ave_out[np.argsort(npairs)], index, distances, ndist=ndist)
     return targ_mat, mnn_pairs
 
-  #@jit((float32[:, :], float32[:, :], int8, int8, int8))
+
+# @jit((float32[:, :], float32[:, :], int8, int8, int8))
 def findMutualNN(data1, data2, k1, k2, n_jobs):
     """findMutualNN finds the mutual nearest neighbors between two sets of data.
 
@@ -114,6 +121,7 @@ def findMutualNN(data1, data2, k1, k2, n_jobs):
                 mutuale.append((index_1, index_2))
     return mutuale
 
+
 def _cosineNormalization(*datas, cos_norm_in, cos_norm_out, n_jobs):
     """_cosineNormalization transforms input data to be centered and normalized.
 
@@ -134,8 +142,14 @@ def _cosineNormalization(*datas, cos_norm_in, cos_norm_out, n_jobs):
             datas = p_n.starmap(scale_rows, zip(datas, in_scaling))
     return datas
 
+
 def _averageCorrection(refdata, mnn1, curdata, mnn2):
     """_averageCorrection computes correction vectors for each MNN pair, and then averages them for each MNN-involved cell in the second batch.
+
+    The difference between the two batches is built one block of genes at a time: holding
+    the whole matrix of pairs by genes, plus the two np.take results it comes from, used to
+    be one of the highest points of a job. The rows of each group are located once instead
+    of once per group. Every value is the same as before.
 
     Args:
         refdata (pandas.DataFrame): matrix of samples by genes of cPC corrected data that serves as the reference data in the MNN alignment.
@@ -147,13 +161,22 @@ def _averageCorrection(refdata, mnn1, curdata, mnn2):
         dict: correction vector and pairs
     """
     npairs = pd.Series(mnn2).value_counts()
-    corvec = np.take(refdata, mnn1, 0) - np.take(curdata, mnn2, 0)
-    cor = np.zeros((len(npairs),corvec.shape[1]))
     mnn2 = np.array(mnn2)
-    #mnn2_sort = np.sort(mnn_targ)
-    for i, v in enumerate(set(mnn2)):
-        cor[i] = corvec[mnn2==v].sum(0)/npairs[v]
-    return cor, list(set(mnn2))
+    uniques = list(set(mnn2))
+    groups = [np.flatnonzero(mnn2 == v) for v in uniques]
+
+    n_genes = refdata.shape[1]
+    cor = np.zeros((len(npairs), n_genes))
+    for start in range(0, n_genes, GENE_BLOCK):
+        stop = min(start + GENE_BLOCK, n_genes)
+        block = np.take(refdata[:, start:stop], mnn1, 0)
+        block -= np.take(curdata[:, start:stop], mnn2, 0)
+        for i, (v, rows) in enumerate(zip(uniques, groups)):
+            cor[i, start:stop] = block[rows].sum(0) / npairs[v]
+        del block
+
+    return cor, uniques
+
 
 def _squashOnBatchDirection(mat, batch_vec):
     """_squashOnBatchDirection - Projecting along the batch vector, and shifting all samples to the center within each batch.
@@ -165,13 +188,19 @@ def _squashOnBatchDirection(mat, batch_vec):
     Returns:
         pandas.DataFrame: corrected matrix
     """
-    batch_vec = batch_vec/np.sqrt(np.sum(batch_vec**2))
+    batch_vec = batch_vec / np.sqrt(np.sum(batch_vec ** 2))
     batch_loc = np.dot(mat, batch_vec)
     mat = mat + np.outer(np.mean(batch_loc) - batch_loc, batch_vec)
     return mat
 
+
 def _computeTricubeWeightedAvg(vals, indices, distances, bandwidth=None, ndist=3):
     """_computeTricubeWeightedAvg - Centralized function to compute tricube averages.
+
+    The weighted sum over the neighbours is accumulated one block of genes at a time. The
+    previous version indexed the whole correction matrix once per neighbour, which created
+    two matrices of cells by genes on top of the output and made this the highest point of
+    a job. Each output value is still the sum of the same terms in the same order.
 
     Args:
         vals (pandas.DataFrame): correction vector
@@ -184,22 +213,29 @@ def _computeTricubeWeightedAvg(vals, indices, distances, bandwidth=None, ndist=3
         [type]: [description]
     """
     if bandwidth is None:
-        middle = int(np.floor(indices.shape[1]/2))
-        mid_dist = distances[:,middle]
+        middle = int(np.floor(indices.shape[1] / 2))
+        mid_dist = distances[:, middle]
         bandwidth = mid_dist * ndist
     bandwidth = np.maximum(1e-8, bandwidth)
 
-    rel_dist = distances.T/bandwidth
+    rel_dist = distances.T / bandwidth
     # don't use pmin(), as this destroys dimensions.
     rel_dist[rel_dist > 1] = 1
-    tricube = (1 - rel_dist**3)**3
-    weight = tricube/np.sum(tricube, axis=0)
+    tricube = (1 - rel_dist ** 3) ** 3
+    weight = tricube / np.sum(tricube, axis=0)
     del rel_dist, tricube, bandwidth
 
-    output = np.zeros((indices.shape[0], vals.shape[1]))
-    for kdx in range(indices.shape[1]):
-        output += np.einsum("ij...,i...->ij...", vals[indices[:,kdx]], weight[kdx])
+    n_genes = vals.shape[1]
+    output = np.zeros((indices.shape[0], n_genes))
+    for start in range(0, n_genes, GENE_BLOCK):
+        stop = min(start + GENE_BLOCK, n_genes)
+        vals_block = np.ascontiguousarray(vals[:, start:stop])
+        out_block = output[:, start:stop]  # a view, so += writes into output
+        for kdx in range(indices.shape[1]):
+            out_block += np.einsum("ij...,i...->ij...", vals_block[indices[:, kdx]], weight[kdx])
+        del vals_block
     return output
+
 
 ###############################################################################
 ##################### Regular MNN Alignment ###################################
@@ -372,10 +408,10 @@ def mnn_correct(*datas, var_index=None, var_subset=None, batch_key='batch', inde
             new_batch_out = out_batches[target]
         print('  Looking for MNNs...')
         mnn = findMutualNN(data1=ref_batch_in, data2=new_batch_in, k1=k1, k2=k2,
-                                          n_jobs=n_jobs)
+                           n_jobs=n_jobs)
         val = np.array(mnn)
-        mnn_ref = val[:,0]
-        mnn_new = val[:,1]
+        mnn_ref = val[:, 0]
+        mnn_new = val[:, 1]
         print('found ' + str(len(mnn_ref)) + " mnns..")
         print('  Computing correction vectors...')
         correction_in = compute_correction(ref_batch_in, new_batch_in, mnn_ref, mnn_new,

@@ -157,12 +157,20 @@ gene_lengths_df = gene_lengths_df.set_index('Gene')
 # Create the final Series object from the 'Length' column
 gene_lengths_series = gene_lengths_df['Length']
 
+# Celligner model. The trimmed file holds only what transform(compute_cPCs=False) reads;
+# combined_output, which inference never touches, costs about 1.9 GB per job. Fall back to
+# the full model when the trimmed one is not there.
+CELLIGNER_FULL = PARENT_DIR / 'src/base_alligner_CCLE_TCGA_optimized_revised.pkl'
+CELLIGNER_TRIMMED = PARENT_DIR / 'src/base_alligner_trimmed.pkl'
+CELLIGNER_PATH = CELLIGNER_TRIMMED if CELLIGNER_TRIMMED.exists() else CELLIGNER_FULL
+print(f"Celligner model: {CELLIGNER_PATH.name}", flush=True)
+
 # Setup preprocess_paths
 preprocess_paths = PreprocessPaths(
     classifier_path=PARENT_DIR / 'src/tumor_classifier_tcga_final_model_revised.json',
     classifier_mapper_path=PARENT_DIR / 'src/tcga_classifier_code_mapper.json',
     imputer_path=PARENT_DIR / 'src/tumor_regressor_final_model.json',
-    celligner_path=PARENT_DIR / 'src/base_alligner_CCLE_TCGA_optimized_revised.pkl',
+    celligner_path=CELLIGNER_PATH,
     tcga_data_path=PARENT_DIR / 'src/tcga_raw.feather',
     tcga_metadata_path=PARENT_DIR / 'src/tcga_oncotree_data.csv',
     tcga_code_map_path=PARENT_DIR / 'src/tcga_code_map.pkl',
