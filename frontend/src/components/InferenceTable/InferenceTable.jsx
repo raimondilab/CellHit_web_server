@@ -1,5 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { InputText } from 'primereact/inputtext';
+import React, { useState, useEffect } from 'react';
 import { Button } from 'primereact/button';
 import { DataTable } from 'primereact/datatable';
 import { Column } from 'primereact/column';
@@ -7,10 +6,49 @@ import { MultiSelect } from 'primereact/multiselect';
 import 'primeicons/primeicons.css';
 import Swal from 'sweetalert2';
 import { saveAs } from 'file-saver';
-import { utils, write } from 'xlsx';
+import { getTablePage, getTableFilters } from '../../ApiFunctions.js';
+
+// Rows shown at a time; the table asks the server for one page of this size
+const PAGE_SIZE = 5;
+
+// Most rows the server returns in one call, which is what an export may take
+const EXPORT_MAX = 50000;
+
+const columnsDefault = [
+    { field: 'DrugName', header: 'DrugName' },
+    { field: 'index', header: 'index' },
+    { field: 'prediction', header: 'prediction' },
+    { field: 'std', header: 'std' },
+    { field: 'QuantileScore', header: 'QuantileScore' },
+    { field: 'PutativeTarget', header: 'PutativeTarget' },
+    { field: 'TopGenes', header: 'TopGenes' },
+    { field: 'ShapPos', header: 'ShapPos' },
+    { field: 'ShapNeg', header: 'ShapNeg' }
+];
+
+// Add the ShapPos / ShapNeg text columns to the rows of one page
+const prepareRows = (rows) => rows.map((row) => {
+    const prepared = { ...row };
+    delete prepared["__typename"];
+    if (prepared.DrugName) prepared.DrugName = String(prepared.DrugName).toUpperCase();
+
+    const posKeys = [];
+    const negKeys = [];
+    if (prepared.ShapDictionary && typeof prepared.ShapDictionary === 'object') {
+        for (const [key, value] of Object.entries(prepared.ShapDictionary)) {
+            if (typeof value === 'number') {
+                if (value > 0) posKeys.push(`${key}:${value.toExponential(2)}`);
+                else if (value < 0) negKeys.push(`${key}:${value.toExponential(2)}`);
+            }
+        }
+    }
+    prepared.ShapPos = posKeys.join(',');
+    prepared.ShapNeg = negKeys.join(',');
+    return prepared;
+});
 
 const InferenceTable = ({
-    inferenceData,
+    task,
     setShapData,
     setDrugKey,
     setCellKey,
@@ -19,93 +57,109 @@ const InferenceTable = ({
     setCellDatabase
 }) => {
 
-    const dt = useRef(null);
+    const [rows, setRows] = useState([]);
+    const [totalRecords, setTotalRecords] = useState(0);
+    const [first, setFirst] = useState(0);
+    const [loading, setLoading] = useState(false);
+    const [exporting, setExporting] = useState(false);
 
-    // Process data
-    inferenceData.forEach(obj => {
-        delete obj["__typename"];
-        if (obj.DrugName) obj.DrugName = obj.DrugName.toUpperCase(); // Force uppercase DrugName
+    const [sortField, setSortField] = useState(null);
+    const [sortOrder, setSortOrder] = useState(0);
 
-        // Process SHAP
-        if (obj.ShapDictionary && typeof obj.ShapDictionary === 'object') {
-            const posKeys = [];
-            const negKeys = [];
-            for (const [key, value] of Object.entries(obj.ShapDictionary)) {
-                if (typeof value === 'number') {
-                    if (value > 0) posKeys.push(`${key}:${value.toExponential(2)}`);
-                    else if (value < 0) negKeys.push(`${key}:${value.toExponential(2)}`);
-                }
-            }
-            obj.ShapPos = posKeys.join(',');
-            obj.ShapNeg = negKeys.join(',');
-        } else {
-            obj.ShapPos = '';
-            obj.ShapNeg = '';
-        }
-    });
-
-    const columnsDefault = [
-        { field: 'DrugName', header: 'DrugName' },
-        { field: 'index', header: 'index' },
-        { field: 'prediction', header: 'prediction' },
-        { field: 'std', header: 'std' },
-        { field: 'QuantileScore', header: 'QuantileScore' },
-        { field: 'PutativeTarget', header: 'PutativeTarget' },
-        { field: 'TopGenes', header: 'TopGenes' },
-        { field: 'ShapPos', header: 'ShapPos' },
-        { field: 'ShapNeg', header: 'ShapNeg' }
-    ];
-
-    const columns = Object.keys(inferenceData[0] || {}).filter(col => col && col !== 'ShapDictionary')
-        .map(col => ({ field: col, header: col }));
-
-    const multiSelectOptions = columns.map(col => ({ label: col.header, value: col.field }));
-    const [visibleColumns, setVisibleColumns] = useState(columnsDefault);
-    const [selectedColumns, setSelectedColumns] = useState(columnsDefault);
-    const [selectedRow, setSelectedRow] = useState(null);
+    const [datasetOptions, setDatasetOptions] = useState([]);
+    const [drugOptions, setDrugOptions] = useState([]);
     const [selectedDatasets, setSelectedDatasets] = useState([]);
     const [selectedDrugs, setSelectedDrugs] = useState([]);
 
-    const uniqueDrugs = useMemo(() => {
-    const filteredByDataset = selectedDatasets.length > 0
-        ? inferenceData.filter(item => selectedDatasets.includes(item.dataset))
-        : inferenceData;
+    const [columns, setColumns] = useState([]);
+    const [visibleColumns, setVisibleColumns] = useState(columnsDefault);
+    const [selectedRow, setSelectedRow] = useState(null);
 
-    return [
-        ...new Set(filteredByDataset.map(inf => inf.DrugName?.trim()))
-    ]
-        .filter(drug => drug)
-        .map(drug => ({ label: drug.toUpperCase(), value: drug }))
-        .sort((a, b) => a.label.localeCompare(b.label));
-    }, [selectedDatasets, inferenceData]);
-
-    const datasets = [
-        ...new Set(inferenceData.map((inf) => inf.dataset?.trim()))
-    ].filter(dataset => dataset)
-        .map(dataset => ({ label: dataset, value: dataset }))
-        .sort((a, b) => a.label.localeCompare(b.label));
-
-    const [filteredData, setFilteredData] = useState(inferenceData);
-
+    // Filter options: every dataset of the task, and the drugs of the chosen ones
     useEffect(() => {
-        let data = [...inferenceData];
+        let cancelled = false;
 
-        if (selectedDatasets.length > 0) {
-            data = data.filter(item => selectedDatasets.includes(item.dataset));
-        }
+        const loadFilters = async () => {
+            const filters = await getTableFilters(task, selectedDatasets);
+            if (cancelled || !filters) return;
 
-        if (selectedDrugs.length > 0) {
-            data = data.filter(item => selectedDrugs.includes(item.DrugName));
-        }
+            setDatasetOptions((filters.datasets || [])
+                .map(dataset => ({ label: dataset, value: dataset }))
+                .sort((a, b) => a.label.localeCompare(b.label)));
 
-        setFilteredData(data);
-    }, [selectedDatasets, selectedDrugs, inferenceData]);
+            const drugs = filters.drugs || [];
+            setDrugOptions(drugs
+                .map(drug => ({ label: String(drug).toUpperCase(), value: drug }))
+                .sort((a, b) => a.label.localeCompare(b.label)));
+
+            // Drop drugs the chosen datasets no longer offer
+            setSelectedDrugs(previous => previous.filter(drug => drugs.includes(drug)));
+        };
+
+        loadFilters();
+        return () => { cancelled = true; };
+    }, [task, selectedDatasets]);
+
+    // One page, whenever the page, the sorting or a filter changes
+    useEffect(() => {
+        let cancelled = false;
+
+        const loadPage = async () => {
+            setLoading(true);
+            const page = await getTablePage(task, {
+                datasets: selectedDatasets,
+                drugs: selectedDrugs,
+                offset: first,
+                limit: PAGE_SIZE,
+                sortField,
+                sortOrder
+            });
+            if (cancelled) return;
+
+            const loaded = page ? prepareRows(page.rows || []) : [];
+            setRows(loaded);
+            setTotalRecords(page ? page.total : 0);
+
+            // The column list comes from the first page that arrives and then stays put
+            if (loaded.length > 0) {
+                setColumns(previous => previous.length > 0 ? previous
+                    : Object.keys(loaded[0])
+                        .filter(col => col && col !== 'ShapDictionary')
+                        .map(col => ({ field: col, header: col })));
+            }
+
+            setLoading(false);
+        };
+
+        loadPage();
+        return () => { cancelled = true; };
+    }, [task, selectedDatasets, selectedDrugs, first, sortField, sortOrder]);
+
+    const multiSelectOptions = columns.map(col => ({ label: col.header, value: col.field }));
+
+    const onDatasetChange = (event) => {
+        setSelectedDatasets(event.value);
+        setFirst(0);
+    };
+
+    const onDrugChange = (event) => {
+        setSelectedDrugs(event.value);
+        setFirst(0);
+    };
+
+    const onPage = (event) => {
+        setFirst(event.first);
+    };
+
+    const onSort = (event) => {
+        setSortField(event.sortField || null);
+        setSortOrder(event.sortOrder || 0);
+        setFirst(0);
+    };
 
     const onColumnToggle = (event) => {
         const selectedFieldNames = event.value;
-        const updatedVisibleColumns = columns.filter(col => selectedFieldNames.includes(col.field));
-        setVisibleColumns(updatedVisibleColumns);
-        setSelectedColumns(event.value);
+        setVisibleColumns(columns.filter(col => selectedFieldNames.includes(col.field)));
     };
 
     const onRowClick = (e) => {
@@ -125,76 +179,6 @@ const InferenceTable = ({
         return rowData === selectedRow ? 'highlighted-row' : '';
     };
 
-    const exportCSV = (tableRef, selectionOnly) => {
-        tableRef.current.exportCSV({ selectionOnly });
-    };
-
-    // Function to prepare data for export
-    const prepareDataForExport = (data) => {
-        return data.map(item => {
-            return visibleColumns.map(col => item[col.field]); // Only export visible columns
-        });
-    };
-
-    const exportExcel = async (dataToExport) => {
-    const xlsx = await import('xlsx');
-
-    const uniquePatients = getUniquePatients(dataToExport);
-
-    const visibleDrugNames = [
-        ...new Set(dataToExport.map(item => item.DrugName))
-    ].filter(Boolean);
-
-    const firstVisibleDrug = visibleDrugNames[0] || 'Unknown';
-
-    Swal.fire({
-        icon: 'info',
-        title: 'Excel Export Notice',
-        html: `
-            <p>A total of <strong>${uniquePatients.length}</strong> patient rows (based on <code>index</code>) for <strong>${firstVisibleDrug}</strong> will be exported. </p>
-            <p>If you want to export data for another drug, please apply the <strong>Drug</strong> filter first.</p>
-        `,
-        confirmButtonText: 'OK'
-    }).then(() => {
-
-        const worksheet = xlsx.utils.json_to_sheet(uniquePatients);
-
-
-        const workbook = { Sheets: { data: worksheet }, SheetNames: ['data'] };
-
-
-        const excelBuffer = xlsx.write(workbook, { bookType: 'xlsx', type: 'array' });
-
-
-        const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-
-
-        saveAs(blob, 'data_export.xlsx');
-    });
-};
-
-
-    const exportPdf = (dataToExport, columns) => {
-        setTimeout(() => {
-            import('jspdf').then((jsPDF) => {
-                import('jspdf-autotable').then(() => {
-                    const doc = new jsPDF.default('landscape', 'pt');
-                    const formattedColumns = columns.map(col => ({
-                        title: col.header,
-                        dataKey: col.field
-                    }));
-                    doc.autoTable({
-                        columns: formattedColumns,
-                        body: dataToExport,
-                        styles: { fontSize: 8 }, // reduce font size
-                        margin: { top: 50 }
-                    });
-                    doc.save('data.pdf');
-                });
-            });
-        }, 100); // Defer execution
-    };
-
     const getUniquePatients = (data) => {
         const seen = new Set();
         return data.filter(item => {
@@ -204,12 +188,126 @@ const InferenceTable = ({
         });
     };
 
+    // Every row of the current filter, which is what the three exports work on
+    const fetchFilteredRows = async () => {
+        if (totalRecords > EXPORT_MAX) {
+            Swal.fire({
+                icon: 'warning',
+                title: 'Too many rows to export',
+                html: `
+                    <p>The current filter holds <strong>${totalRecords}</strong> rows.</p>
+                    <p>Please apply the <strong>Drug</strong> filter first, then export.</p>
+                `,
+                confirmButtonText: 'OK'
+            });
+            return null;
+        }
+
+        setExporting(true);
+        const page = await getTablePage(task, {
+            datasets: selectedDatasets,
+            drugs: selectedDrugs,
+            offset: 0,
+            limit: EXPORT_MAX,
+            sortField,
+            sortOrder
+        });
+        setExporting(false);
+
+        if (!page || !page.rows || page.rows.length === 0) return null;
+        return prepareRows(page.rows);
+    };
+
+    const exportNotice = (data) => {
+        const uniquePatients = getUniquePatients(data);
+        const firstVisibleDrug = data.find(item => item.DrugName)?.DrugName || 'Unknown';
+        return { uniquePatients, firstVisibleDrug };
+    };
+
+    const exportCsv = async () => {
+        const data = await fetchFilteredRows();
+        if (!data) return;
+
+        const escape = (value) => {
+            const text = value === null || value === undefined ? '' : String(value);
+            return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+        };
+
+        const lines = [visibleColumns.map(col => escape(col.header)).join(',')];
+        data.forEach(row => {
+            lines.push(visibleColumns.map(col => escape(row[col.field])).join(','));
+        });
+
+        const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+        saveAs(blob, 'data_export.csv');
+    };
+
+    const exportExcel = async () => {
+        const data = await fetchFilteredRows();
+        if (!data) return;
+
+        const xlsx = await import('xlsx');
+        const { uniquePatients, firstVisibleDrug } = exportNotice(data);
+
+        Swal.fire({
+            icon: 'info',
+            title: 'Excel Export Notice',
+            html: `
+                <p>A total of <strong>${uniquePatients.length}</strong> patient rows (based on <code>index</code>) for <strong>${firstVisibleDrug}</strong> will be exported. </p>
+                <p>If you want to export data for another drug, please apply the <strong>Drug</strong> filter first.</p>
+            `,
+            confirmButtonText: 'OK'
+        }).then(() => {
+            const worksheet = xlsx.utils.json_to_sheet(uniquePatients);
+            const workbook = { Sheets: { data: worksheet }, SheetNames: ['data'] };
+            const excelBuffer = xlsx.write(workbook, { bookType: 'xlsx', type: 'array' });
+            const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+            saveAs(blob, 'data_export.xlsx');
+        });
+    };
+
+    const exportPdf = async () => {
+        const data = await fetchFilteredRows();
+        if (!data) return;
+
+        const { uniquePatients, firstVisibleDrug } = exportNotice(data);
+
+        Swal.fire({
+            icon: 'info',
+            title: 'PDF Export Notice',
+            html: `
+                <p>A total of <strong>${uniquePatients.length}</strong> patient rows (based on <code>index</code>) for <strong>${firstVisibleDrug}</strong> will be exported. </p>
+                <p>If you want to export data for another drug, please apply the <strong>Drug</strong> filter first.</p>
+            `,
+            confirmButtonText: 'OK'
+        }).then(() => {
+            setTimeout(() => {
+                import('jspdf').then((jsPDF) => {
+                    import('jspdf-autotable').then(() => {
+                        const doc = new jsPDF.default('landscape', 'pt');
+                        const formattedColumns = visibleColumns.map(col => ({
+                            title: col.header,
+                            dataKey: col.field
+                        }));
+                        doc.autoTable({
+                            columns: formattedColumns,
+                            body: uniquePatients,
+                            styles: { fontSize: 8 }, // reduce font size
+                            margin: { top: 50 }
+                        });
+                        doc.save('data.pdf');
+                    });
+                });
+            }, 100); // Defer execution
+        });
+    };
+
     const handleClick = () => {
         navigator.clipboard.writeText(window.location.href);
     };
 
     const handleResetData = () => {
-        setSelectedRow([]);
+        setSelectedRow(null);
         setShapData();
     };
 
@@ -236,8 +334,8 @@ const InferenceTable = ({
                 <div className="flex justify-content-end">
                     <MultiSelect
                         value={selectedDatasets}
-                        options={datasets}
-                        onChange={(e) => setSelectedDatasets(e.value)}
+                        options={datasetOptions}
+                        onChange={onDatasetChange}
                         optionLabel="label"
                         optionValue="value"
                         display="chip"
@@ -246,11 +344,12 @@ const InferenceTable = ({
                     />
                     <MultiSelect
                         value={selectedDrugs}
-                        options={uniqueDrugs}
-                        onChange={(e) => setSelectedDrugs(e.value)}
+                        options={drugOptions}
+                        onChange={onDrugChange}
                         optionLabel="label"
                         optionValue="value"
                         display="chip"
+                        filter
                         placeholder="Filter by drug"
                         style={{ width: '200px', marginRight: '10px' }}
                     />
@@ -268,32 +367,9 @@ const InferenceTable = ({
                     display="chip"
                     style={{ width: '200px', marginRight: '10px' }}
                 />
-                <Button icon="pi pi-file" className="p-button-rounded p-mr-2" onClick={() => exportCSV(dt, false)} />
-                <Button icon="pi pi-file-excel" className="p-button-success p-button-rounded p-mr-2" onClick={() => exportExcel(filteredData)} />
-                <Button
-                    icon="pi pi-file-pdf"
-                    className="p-button-warning p-button-rounded"
-                    onClick={() => {
-                        const uniquePatients = getUniquePatients(filteredData);
-                        const visibleDrugNames = [
-                            ...new Set(filteredData.map(item => item.DrugName))
-                        ].filter(Boolean);
-
-                        const firstVisibleDrug = filteredData.find(item => item.DrugName)?.DrugName || 'Unknown';
-
-                        Swal.fire({
-                            icon: 'info',
-                            title: 'PDF Export Notice',
-                            html: `
-                                <p>A total of <strong>${uniquePatients.length}</strong> patient rows (based on <code>index</code>) for <strong>${firstVisibleDrug}</strong> will be exported. </p>
-                                <p>If you want to export data for another drug, please apply the <strong>Drug</strong> filter first.</p>
-                            `,
-                            confirmButtonText: 'OK'
-                        }).then(() => {
-                            exportPdf(uniquePatients, visibleColumns);
-                        });
-                    }}
-                />
+                <Button icon="pi pi-file" className="p-button-rounded p-mr-2" loading={exporting} onClick={exportCsv} />
+                <Button icon="pi pi-file-excel" className="p-button-success p-button-rounded p-mr-2" loading={exporting} onClick={exportExcel} />
+                <Button icon="pi pi-file-pdf" className="p-button-warning p-button-rounded" loading={exporting} onClick={exportPdf} />
                 <Button icon="pi pi-link" severity="help" className="p-button-rounded p-mr-2" onClick={handleClick} />
             </div>
         </div>
@@ -301,10 +377,17 @@ const InferenceTable = ({
 
     return (
         <DataTable
-            ref={dt}
-            value={filteredData}
+            value={rows}
+            lazy
             paginator
-            rows={5}
+            first={first}
+            rows={PAGE_SIZE}
+            totalRecords={totalRecords}
+            onPage={onPage}
+            onSort={onSort}
+            sortField={sortField}
+            sortOrder={sortOrder}
+            loading={loading}
             emptyMessage="No inference found."
             removableSort
             header={header}

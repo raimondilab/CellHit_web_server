@@ -16,7 +16,7 @@ import Swal from 'sweetalert2';
 import axios from 'axios';
 import { ProgressSpinner } from 'primereact/progressspinner';
 import { TabView, TabPanel } from 'primereact/tabview';
-import { getTaskResultsStep, getDistribution, getHeatmap } from '../../ApiFunctions.js';
+import { getDistribution, getHeatmap, getTableFilters } from '../../ApiFunctions.js';
 import { InputNumber } from 'primereact/inputnumber';
 import { Checkbox } from 'primereact/checkbox';
 import { SelectButton } from 'primereact/selectbutton';
@@ -121,7 +121,7 @@ useEffect(() => {
 
   const [height, setHeight] = useState("500");
   const umapData = result ? result : "{}"
-  const [inferenceData, setInferenceData] = useState([]);
+  // The inference table is loaded page by page by InferenceTable itself, from the task id
   const [heatmapData, setHeatmapData] = useState("{}");
   const [umapPlotData, setUmapPlotData] = useState("{}");
   const [umapType, setUmapType] = useState('oncotree');
@@ -164,12 +164,10 @@ useEffect(() => {
   };
 
 // Control Calls
-const [callNumberTable, setCallNumberTable] = useState(1);
 const [callNumberHeatmap, setCallNumberHeatmap] = useState(1);
 const [activeTabIndex, setActiveTabIndex] = useState(0);
 
 // Load data tab
-const [tableLoadData, setTableLoadData] = useState(false);
 const [heatmapLoadData, setHeatmapLoadData] = useState(false);
 const [shapData, setShapData] = useState();
 const [cellData, setCellData] = useState();
@@ -277,30 +275,6 @@ const handleColorBy = (e) => {
     }
 };
 
-const handleTable = async () => {
-
-    if (activeTabIndex === 1 && inferenceData.length === 0) {
-        setTableLoadData(true);
-        try {
-
-          const tableData = await getTaskResultsStep(task, "table");
-
-            if (tableData){
-                 setInferenceData(tableData);
-            } else {
-                // No table data available
-                setInferenceData([]);
-            }
-        } catch (error) {
-            console.error("Error fetching table data:", error);
-        } finally {
-            setTableLoadData(false);
-        }
-
-        setCallNumberTable(callNumberTable + 1);
-    }
-}
-
 const handleClick = () => {
     navigator.clipboard.writeText(window.location.href);
      Swal.fire({
@@ -317,23 +291,24 @@ const handleHeatmap = async () => {
 
         try {
 
-            const heatmapJson = await getTaskResultsStep(task, "heatmap");
-            //setHeatmapDataJson(heatmapJson);
-            //setHeatmapDataStaJson("{}");
+            // The drug databases of this task; the heatmap itself is drawn by the
+            // effect below, once a database is chosen
+            const filters = await getTableFilters(task);
+            const databases = filters && filters.datasets ? filters.datasets : [];
 
-            if (heatmapJson){
+            if (databases.length > 0) {
 
-                // Getting first key
-                const firstKey = heatmapJson && typeof heatmapJson === "object" ? Object.keys(heatmapJson)[0] : null;
-                setUniqueDatabase(Object.keys(heatmapJson));
-                setDatabase(firstKey);
+                setUniqueDatabase(databases);
+                setDatabase(databases[0]);
 
             } else {
                 // No heatmap data available
                 setHeatmapData("{}");
+                setHeatmapLoadData(false);
             }
         } catch (error) {
-            console.error("Error fetching table data:", error);
+            console.error("Error fetching heatmap data:", error);
+            setHeatmapLoadData(false);
         }
 
         setCallNumberHeatmap(2);
@@ -342,10 +317,6 @@ const handleHeatmap = async () => {
 
 // Get tab data
 useEffect(() => {
-
-    if (activeTabIndex === 1 && callNumberTable === 1) {
-         handleTable();
-    }
 
     if (activeTabIndex === 2 && callNumberHeatmap === 1) {
         handleHeatmap();
@@ -359,7 +330,7 @@ useEffect(() => {
      setPredictedValue();
      setTitleDrug();
 
-}, [activeTabIndex, callNumberTable, callNumberHeatmap]);
+}, [activeTabIndex, callNumberHeatmap]);
 
     return (
     <>
@@ -456,21 +427,15 @@ useEffect(() => {
                 <TabPanel header="Inference">
                    <h4 className="display-6 fw-bold mb-5">Inference<sup><Button icon="pi pi-info"
                    onClick={() => showIn('top-right')} text size="small" className="btn-dialog" /></sup></h4>
-                    { tableLoadData &&  (
-                         <div className="row mb-5">
-                            <ProgressSpinner style={{width: '50px', height: '50px'}}
-                            strokeWidth="8" fill="var(--surface-ground)" animationDuration=".5s" />
-                         </div>
-                    )}
-                    { !tableLoadData &&  (
+                    { activeTabIndex === 1 &&  (
                        <div className="row mb-4">
                         <div className="col-12 nopadding">
-                          <InferenceTable inferenceData={inferenceData}  setShapData={setShapData}  setTitleDrug={setTitleDrug}
+                          <InferenceTable task={task}  setShapData={setShapData}  setTitleDrug={setTitleDrug}
                           setDrugKey={setDrugKey} setCellKey={setCellKey} setPredictedValue={setPredictedValue} setCellDatabase={setCellDatabase}/>
                          </div>
                        </div>
                      )}
-                     { (!tableLoadData && shapData) && (
+                     { shapData && (
                         <div className="row">
                           <div className="col-12 col-md-4 nopadding">
                             <div className="rounded-3 shadow img-fluid">
@@ -535,9 +500,7 @@ useEffect(() => {
                      </div>
                     </div>
                       <div className="col-10 nopadding">
-                        <div className="img-fluid" style={{ height: height}}>
-                         <HeatMap jsonData={heatmapData}/>
-                        </div>
+                        <HeatMap jsonData={heatmapData} height={height}/>
                       </div>
                     </div>
                     )}
