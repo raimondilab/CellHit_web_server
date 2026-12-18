@@ -134,19 +134,27 @@ const HomePage = () => {
             <Header />
             <section className="py-1" id="home">
                 <div className="container d-flex align-items-center justify-content-center min-vh-100 text-center">
-                    <div className="row align-items-center">
+                    {/* w-100 keeps the row from taking its width from its own content:
+                        without it the image width depends on the image, and the block
+                        still moves when the image arrives */}
+                    <div className="row align-items-center w-100">
                         <div className="col">
-                            <img src="/assets/images/1.webp" alt="Database" className="img-fluid w-30" />
+                            {/* width and height let the browser keep the space before the
+                                image arrives, so the centred block does not jump */}
+                            <img src="/assets/images/1.webp" alt="Database" className="img-fluid w-30"
+                                 width="800" height="412" fetchpriority="high" decoding="async" />
                             <h1 className="display-2 fw-semi-bold lh-sm fs-4 fs-lg-6 fs-xxl-8">Discover CellHit</h1>
                             <p className="mb-4 fs-1 fs-lg-1 fs-xxl-2">
                                 Interpretable models for drug-response prediction
                             </p>
                             <div className="mb-4">
                             <Button className="btn-example shadow-none me-3 mb-5"  loading={loading} onClick={load} label="Explore now&nbsp;">
-                                <img alt="logo" src="/assets/images/resistance.webp" className="img-fluid btn-img"></img>
+                                <img alt="logo" src="/assets/images/resistance.webp" className="img-fluid btn-img"
+                                     width="90" height="90" decoding="async"></img>
                             </Button>
                             <Button className="btn-run shadow-none mb-5"  label="Run CellHit&nbsp;" onClick={runPage}>
-                                <img alt="logo" src="/assets/images/nanomedicine.webp" className="img-fluid btn-img"></img>
+                                <img alt="logo" src="/assets/images/nanomedicine.webp" className="img-fluid btn-img"
+                                     width="90" height="90" decoding="async"></img>
                             </Button>
                             <p className="mb-2 fs--1 fst-italic">
                                 This website is free and open to all users. No login is required, and it does not use cookies

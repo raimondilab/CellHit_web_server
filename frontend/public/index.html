@@ -11,6 +11,13 @@
     />
     <link rel="apple-touch-icon" href="%PUBLIC_URL%/assets/images/bg.png" />
     <link rel="manifest" href="%PUBLIC_URL%/manifest.json" />
+    <!-- Open the connection to the outside hosts while the page is still parsing -->
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+    <link rel="preconnect" href="https://unpkg.com" crossorigin />
+    <link rel="preconnect" href="https://mirrors.creativecommons.org" />
+    <!-- The page is drawn by the bundle, so the browser only finds this image once the
+         bundle has run; asking for it here starts it at the same time as the bundle -->
+    <link rel="preload" as="image" href="%PUBLIC_URL%/assets/images/1.webp" fetchpriority="high" />
     <!--  Introduce Bootstrap CSS -->
     <link
       rel="stylesheet"
